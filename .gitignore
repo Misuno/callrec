@@ -1,4 +1,5 @@
 /target
-/result
+/result*
 /.direnv
 /.claude/settings.local.json
+/target-cuda

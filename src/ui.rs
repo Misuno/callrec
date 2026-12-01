@@ -20,7 +20,10 @@ use crate::app::{
     self, ChannelView, Command, DeviceStatus, LogEntry, QuitReason, Severity, Snapshot, State,
     format_duration,
 };
+use crate::calls::Call;
+use crate::calls_ui::{self, CallsScreen};
 use crate::mixer::{Channel, LEVEL_FLOOR_DB};
+use crate::transcribe;
 use crate::writer::speaker_names;
 
 /// Lowest level the meter shows; quieter is an empty bar.
@@ -60,11 +63,15 @@ const DIALOG_BUTTON_GAP: usize = 3;
 const DIALOG_BUTTON_GAP_CELLS: u16 = 3;
 
 /// What the user asked for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
     Command(Command),
     /// Save the recording, if any, and exit.
     Quit(QuitReason),
+    /// Start transcribing this call (call manager).
+    Transcribe(Box<Call>),
+    /// Stop the running transcription.
+    CancelTranscription,
 }
 
 /// Questions on top of the screen (spec 3). They know nothing about each
@@ -108,6 +115,13 @@ enum Edit {
     Moved,
     /// Not an editing key.
     Ignored,
+}
+
+/// The two screens: the recorder (spec 3) and the call manager (spec 3b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Recorder,
+    Calls,
 }
 
 /// Elements the keyboard focus moves between, in Tab order.
@@ -222,6 +236,9 @@ pub struct Ui {
     now: Instant,
     /// Start of the current pause, for the timer on the pause button.
     paused_since: Option<Instant>,
+    screen: Screen,
+    /// The call manager; `None` where there is no calls directory to show.
+    calls: Option<CallsScreen>,
 }
 
 impl Ui {
@@ -243,6 +260,8 @@ impl Ui {
             caret: 0,
             now,
             paused_since: None,
+            screen: Screen::Recorder,
+            calls: None,
         };
         ui.update(snapshot, now);
         ui
@@ -272,6 +291,24 @@ impl Ui {
     /// Then Enter acts when released, otherwise when pressed (spec 3).
     pub fn set_enter_on_release(&mut self, on: bool) {
         self.enter_on_release = on;
+    }
+
+    /// Adds the call manager screen, opened with `F2`.
+    pub fn set_calls(&mut self, calls: CallsScreen) {
+        self.calls = Some(calls);
+    }
+
+    /// A transcription job was started: the manager shows it.
+    pub fn transcription_started(&mut self, stem: &str) {
+        if let Some(calls) = &mut self.calls {
+            calls.started(stem);
+        }
+    }
+
+    /// Progress or the end of a transcription job. Returns the text for the
+    /// log when the job ended.
+    pub fn transcription_event(&mut self, event: transcribe::Event) -> Option<(Severity, String)> {
+        self.calls.as_mut()?.event(event)
     }
 
     /// A key event. Keys act when pressed and auto-repeat as usual; only
@@ -311,6 +348,13 @@ impl Ui {
     }
 
     fn dispatch(&mut self, key: KeyEvent) -> Option<UiAction> {
+        if self.screen == Screen::Calls {
+            return self.calls_key(key);
+        }
+        if key.code == KeyCode::F(2) && self.dialog.is_none() && self.calls.is_some() {
+            self.open_calls();
+            return None;
+        }
         if let Some(dialog) = self.dialog {
             return self.dialog_key(dialog, key);
         }
@@ -341,6 +385,10 @@ impl Ui {
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent) -> Option<UiAction> {
+        if self.screen == Screen::Calls {
+            let outcome = self.calls.as_mut()?.mouse(mouse);
+            return self.calls_outcome(outcome);
+        }
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return None;
         }
@@ -360,6 +408,30 @@ impl Ui {
                 self.activate(focus)
             }
             Target::Dialog(button) => self.press_dialog(button),
+        }
+    }
+
+    fn open_calls(&mut self) {
+        if let Some(calls) = &mut self.calls {
+            calls.refresh();
+            self.screen = Screen::Calls;
+        }
+    }
+
+    fn calls_key(&mut self, key: KeyEvent) -> Option<UiAction> {
+        let outcome = self.calls.as_mut()?.key(key);
+        self.calls_outcome(outcome)
+    }
+
+    fn calls_outcome(&mut self, outcome: calls_ui::Outcome) -> Option<UiAction> {
+        match outcome {
+            calls_ui::Outcome::Idle => None,
+            calls_ui::Outcome::Back => {
+                self.screen = Screen::Recorder;
+                None
+            }
+            calls_ui::Outcome::Transcribe(call) => Some(UiAction::Transcribe(Box::new(call))),
+            calls_ui::Outcome::Cancel => Some(UiAction::CancelTranscription),
         }
     }
 
@@ -621,6 +693,12 @@ impl Ui {
     /// enough), the title field and status, the name fields, the log in the
     /// remaining space, buttons at the bottom.
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
+        if self.screen == Screen::Calls
+            && let Some(calls) = &mut self.calls
+        {
+            calls.draw(frame, status_line(&self.snapshot));
+            return;
+        }
         self.targets.clear();
         let side_by_side = frame.area().width >= SIDE_BY_SIDE_MIN_WIDTH;
         let devices_height = if side_by_side {
@@ -649,7 +727,8 @@ impl Ui {
         render_channel(frame, mic_area, Channel::Mic, &snapshot.mic, &self.mic);
         render_channel(frame, them_area, Channel::Them, &snapshot.them, &self.them);
         frame.render_widget(
-            Paragraph::new(status_line(snapshot)).block(Block::bordered().title(" callrec ")),
+            Paragraph::new(status_line(snapshot))
+                .block(Block::bordered().title(" callrec  [F2 звонки] ")),
             status,
         );
 

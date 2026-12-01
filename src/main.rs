@@ -4,8 +4,11 @@
 //! start-up recovery dialog and the UI event loop (spec 5.1, 6.6, 6.7).
 
 mod app;
+mod calls;
+mod calls_ui;
 mod mixer;
 mod pw;
+mod transcribe;
 mod ui;
 mod writer;
 
@@ -32,8 +35,12 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::app::{App, Command, DiskStorage, LogEntry, QuitReason, Severity};
+use crate::calls_ui::CallsScreen;
+use crate::transcribe::{CHILD_FLAG, Job, Settings as TranscribeSettings, Worker};
 use crate::ui::{RecoveryChoice, Ui, UiAction};
 
+/// How long quitting waits for a running transcription to stop.
+const TRANSCRIBE_STOP_WAIT: Duration = Duration::from_secs(3);
 /// UI refresh interval (spec 5.1).
 const FRAME: Duration = Duration::from_millis(50);
 /// Lock file that keeps a second instance from touching our `.flac.part`.
@@ -51,6 +58,18 @@ static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
 fn main() -> anyhow::Result<()> {
+    // `callrec --transcribe <json>`: the transcription child (spec 5.8). It
+    // touches neither the terminal nor the lock of the recorder.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == CHILD_FLAG) {
+        let json = args
+            .next()
+            .map(PathBuf::from)
+            .context("--transcribe: нужен путь к JSON звонка")?;
+        let done = transcribe::child_main(&json, &mut io::stdout().lock());
+        std::process::exit(i32::from(!done));
+    }
+
     let dir = writer::default_dir().context("каталог записей")?;
     fs::create_dir_all(&dir).with_context(|| format!("создание {}", dir.display()))?;
     let _lock = lock_instance(&dir)?;
@@ -81,7 +100,7 @@ fn main() -> anyhow::Result<()> {
         ),
     }
 
-    let log = run_session(&mut terminal, app, &quit_signal)?;
+    let log = run_session(&mut terminal, app, &dir, &quit_signal)?;
     drop(terminal);
     drop(guard);
     print_log(&log);
@@ -93,6 +112,7 @@ fn main() -> anyhow::Result<()> {
 fn run_session(
     terminal: &mut Term,
     mut app: App<DiskStorage>,
+    dir: &Path,
     quit_signal: &AtomicUsize,
 ) -> anyhow::Result<Vec<LogEntry>> {
     let (pcm_tx, pcm_rx) = crossbeam_channel::bounded(pw::PCM_QUEUE_CHUNKS);
@@ -110,6 +130,10 @@ fn run_session(
     let mut log = first.log.clone();
     let mut ui = Ui::new(first, Instant::now());
     ui.set_enter_on_release(KEYBOARD_ENHANCED.load(Ordering::Relaxed));
+    let (transcriber, unavailable) = start_transcriber(dir);
+    ui.set_calls(CallsScreen::new(dir.to_owned(), unavailable));
+    // Results of transcriptions, for the log printed on exit.
+    let mut transcript_log: Vec<LogEntry> = Vec::new();
     let mut terminal_ok = true;
     let mut quitting = false;
     // Asks the recorder thread to save and exit; the loop then waits for it.
@@ -146,7 +170,25 @@ fn run_session(
                 let _ = command_tx.send(command);
             }
             Some(UiAction::Quit(reason)) => quit(&mut quitting, reason),
+            Some(UiAction::Transcribe(call)) => {
+                if let Some(worker) = &transcriber {
+                    ui.transcription_started(&call.stem);
+                    worker.start(Job {
+                        call: *call,
+                        dir: dir.to_owned(),
+                    });
+                }
+            }
+            Some(UiAction::CancelTranscription) => {
+                if let Some(worker) = &transcriber {
+                    worker.cancel();
+                }
+            }
             None => {}
+        }
+
+        if let Some(worker) = &transcriber {
+            relay_transcription(worker, &mut ui, &mut transcript_log);
         }
 
         let mut finished = false;
@@ -177,7 +219,37 @@ fn run_session(
         });
     }
     pipewire.shutdown();
+    if let Some(worker) = transcriber {
+        worker.shutdown(TRANSCRIBE_STOP_WAIT);
+    }
+    log.extend(transcript_log);
     Ok(log)
+}
+
+/// Hands what the transcription thread reported to the UI, and the final
+/// results to the log printed on exit.
+fn relay_transcription(worker: &Worker, ui: &mut Ui, log: &mut Vec<LogEntry>) {
+    while let Ok(event) = worker.events.try_recv() {
+        if let Some((severity, text)) = ui.transcription_event(event) {
+            log.push(LogEntry {
+                at: Local::now(),
+                text,
+                severity,
+            });
+        }
+    }
+}
+
+/// Starts the transcription thread. Without models or a thread the call
+/// manager still works; it says why transcribing is unavailable.
+fn start_transcriber(dir: &Path) -> (Option<Worker>, Option<String>) {
+    match TranscribeSettings::discover(dir) {
+        Ok(_) => match std::env::current_exe().and_then(Worker::spawn) {
+            Ok(worker) => (Some(worker), None),
+            Err(e) => (None, Some(format!("запуск распознавания: {e}"))),
+        },
+        Err(e) => (None, Some(e.to_string())),
+    }
 }
 
 /// Name of the quit signal received so far, if any.

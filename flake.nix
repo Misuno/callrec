@@ -54,8 +54,11 @@
             pipewire
             sherpa-onnx
             onnxruntime
-            # zstd-sys (build dependency of sherpa-onnx-sys) looks it up via pkg-config
+            # Same system libraries as the package (default.nix)
             zstd
+            bzip2
+            xz
+            oniguruma
           ];
 
           packages = with pkgs; [

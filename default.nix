@@ -9,6 +9,9 @@
   sherpa-onnx,
   onnxruntime,
   zstd,
+  bzip2,
+  xz,
+  oniguruma,
   # CUDA variant (flake output `cuda`): the toolkit, the environment that
   # ct2rs-sys needs and the link flags for cuDNN, cuBLAS and the driver.
   cudaSupport ? false,
@@ -52,8 +55,13 @@ rustPlatform.buildRustPackage {
     pipewire
     sherpa-onnx
     onnxruntime
-    # zstd-sys (build dependency of sherpa-onnx-sys) looks it up via pkg-config
+    # nixpkgs makes these -sys crates link the system library (found via
+    # pkg-config) instead of building their own copy: zstd, bzip2, xz for
+    # sherpa-onnx-sys's build script, oniguruma for the ct2rs tokenizer.
     zstd
+    bzip2
+    xz
+    oniguruma
   ];
 
   # sherpa-onnx is linked dynamically; the crate version must match nixpkgs.

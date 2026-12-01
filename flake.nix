@@ -54,6 +54,8 @@
             pipewire
             sherpa-onnx
             onnxruntime
+            # zstd-sys (build dependency of sherpa-onnx-sys) looks it up via pkg-config
+            zstd
           ];
 
           packages = with pkgs; [

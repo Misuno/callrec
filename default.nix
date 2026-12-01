@@ -8,6 +8,7 @@
   makeWrapper,
   sherpa-onnx,
   onnxruntime,
+  zstd,
   # CUDA variant (flake output `cuda`): the toolkit, the environment that
   # ct2rs-sys needs and the link flags for cuDNN, cuBLAS and the driver.
   cudaSupport ? false,
@@ -51,6 +52,8 @@ rustPlatform.buildRustPackage {
     pipewire
     sherpa-onnx
     onnxruntime
+    # zstd-sys (build dependency of sherpa-onnx-sys) looks it up via pkg-config
+    zstd
   ];
 
   # sherpa-onnx is linked dynamically; the crate version must match nixpkgs.

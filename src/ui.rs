@@ -696,9 +696,14 @@ impl Ui {
         if self.screen == Screen::Calls
             && let Some(calls) = &mut self.calls
         {
-            calls.draw(frame, status_line(&self.snapshot));
+            calls.draw(frame, status_line(&self.snapshot), self.now);
             return;
         }
+        // A transcription left running on the call manager stays in view.
+        let status_title = match self.calls.as_ref().and_then(CallsScreen::running_summary) {
+            Some(running) => format!(" callrec  [F2 звонки · {running}] "),
+            None => " callrec  [F2 звонки] ".to_owned(),
+        };
         self.targets.clear();
         let side_by_side = frame.area().width >= SIDE_BY_SIDE_MIN_WIDTH;
         let devices_height = if side_by_side {
@@ -727,8 +732,7 @@ impl Ui {
         render_channel(frame, mic_area, Channel::Mic, &snapshot.mic, &self.mic);
         render_channel(frame, them_area, Channel::Them, &snapshot.them, &self.them);
         frame.render_widget(
-            Paragraph::new(status_line(snapshot))
-                .block(Block::bordered().title(" callrec  [F2 звонки] ")),
+            Paragraph::new(status_line(snapshot)).block(Block::bordered().title(status_title)),
             status,
         );
 

@@ -14,6 +14,8 @@ use thiserror::Error;
 
 /// Subdirectory of the calls directory that holds the transcripts.
 pub const TRANSCRIPTIONS_DIR: &str = "transcriptions";
+/// Extension of the transcript, the only file a transcription writes.
+pub const TRANSCRIPT_EXT: &str = "md";
 /// Key in the call's JSON that marks a recognized call (spec 3b).
 pub const TRANSCRIPT_KEY: &str = "transcript";
 
@@ -80,6 +82,9 @@ pub struct Call {
     /// The call has a transcript: marked in the JSON, or made earlier by the
     /// scripts and found in the transcripts directory.
     pub transcribed: bool,
+    /// The Markdown transcript to show, if the call has one: the file named
+    /// in the JSON, else `transcriptions/<stem>.transcript.md`.
+    pub transcript: Option<PathBuf>,
 }
 
 impl Call {
@@ -129,7 +134,17 @@ pub fn read_call(dir: &Path, json: &Path) -> Result<Call, CallsError> {
         .iter()
         .filter_map(|(index, name)| Some((index.parse().ok()?, name.clone())))
         .collect();
-    let transcribed = raw.transcript.is_some() || transcript_path(dir, &stem, "json").is_file();
+    let legacy_md = transcript_path(dir, &stem, TRANSCRIPT_EXT);
+    let transcribed = raw.transcript.is_some()
+        || legacy_md.is_file()
+        || transcript_path(dir, &stem, "json").is_file();
+    let transcript = raw
+        .transcript
+        .as_ref()
+        .and_then(|t| t.get("file"))
+        .and_then(Value::as_str)
+        .map(|file| dir.join(file))
+        .or_else(|| transcribed.then_some(legacy_md));
     Ok(Call {
         json: json.to_owned(),
         title: raw.title.unwrap_or_default().trim().to_owned(),
@@ -142,6 +157,7 @@ pub fn read_call(dir: &Path, json: &Path) -> Result<Call, CallsError> {
         participants: raw.participants,
         audio: raw.files.iter().map(|file| dir.join(file)).collect(),
         transcribed,
+        transcript,
         stem,
     })
 }
@@ -258,6 +274,7 @@ mod tests {
         assert_eq!(call.channels.get(&1).map(String::as_str), Some("them"));
         assert!(call.audio_ready());
         assert!(!call.transcribed);
+        assert_eq!(call.transcript, None);
     }
 
     #[test]
@@ -295,6 +312,22 @@ mod tests {
         write(dir.path(), "a.json", LEGACY);
         fs::create_dir(dir.path().join(TRANSCRIPTIONS_DIR)).unwrap();
         write(dir.path(), "transcriptions/a.transcript.json", "{}");
+
+        let call = read_call(dir.path(), &dir.path().join("a.json")).unwrap();
+
+        assert!(call.transcribed);
+        assert_eq!(
+            call.transcript,
+            Some(dir.path().join("transcriptions/a.transcript.md"))
+        );
+    }
+
+    #[test]
+    fn a_markdown_transcript_alone_counts_as_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.json", LEGACY);
+        fs::create_dir(dir.path().join(TRANSCRIPTIONS_DIR)).unwrap();
+        write(dir.path(), "transcriptions/a.transcript.md", "# a");
 
         let call = read_call(dir.path(), &dir.path().join("a.json")).unwrap();
 
@@ -345,7 +378,12 @@ mod tests {
         assert_eq!(keys.first().map(|k| k.as_str()), Some("title"));
         assert_eq!(keys.last().map(|k| k.as_str()), Some("transcript"));
         assert!(!dir.path().join("a.json.part").exists());
-        assert!(read_call(dir.path(), &json).unwrap().transcribed);
+        let call = read_call(dir.path(), &json).unwrap();
+        assert!(call.transcribed);
+        assert_eq!(
+            call.transcript,
+            Some(dir.path().join("transcriptions/a.transcript.md"))
+        );
     }
 
     #[test]

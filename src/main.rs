@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use chrono::Local;
-use crossbeam_channel::TryRecvError;
+use crossbeam_channel::{Sender, TryRecvError};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -35,6 +35,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::app::{App, Command, DiskStorage, LogEntry, QuitReason, Severity};
+use crate::calls::Call;
 use crate::calls_ui::CallsScreen;
 use crate::transcribe::{CHILD_FLAG, Job, Settings as TranscribeSettings, Worker};
 use crate::ui::{RecoveryChoice, Ui, UiAction};
@@ -131,9 +132,13 @@ fn run_session(
     let mut ui = Ui::new(first, Instant::now());
     ui.set_enter_on_release(KEYBOARD_ENHANCED.load(Ordering::Relaxed));
     let (transcriber, unavailable) = start_transcriber(dir);
+    if let Some(why) = &unavailable {
+        let _ = command_tx.send(Command::Notify(
+            Severity::Warning,
+            format!("Распознавание недоступно: {why}"),
+        ));
+    }
     ui.set_calls(CallsScreen::new(dir.to_owned(), unavailable));
-    // Results of transcriptions, for the log printed on exit.
-    let mut transcript_log: Vec<LogEntry> = Vec::new();
     let mut terminal_ok = true;
     let mut quitting = false;
     // Asks the recorder thread to save and exit; the loop then waits for it.
@@ -172,11 +177,7 @@ fn run_session(
             Some(UiAction::Quit(reason)) => quit(&mut quitting, reason),
             Some(UiAction::Transcribe(call)) => {
                 if let Some(worker) = &transcriber {
-                    ui.transcription_started(&call.stem);
-                    worker.start(Job {
-                        call: *call,
-                        dir: dir.to_owned(),
-                    });
+                    start_transcription(worker, &mut ui, &command_tx, *call, dir);
                 }
             }
             Some(UiAction::CancelTranscription) => {
@@ -188,7 +189,7 @@ fn run_session(
         }
 
         if let Some(worker) = &transcriber {
-            relay_transcription(worker, &mut ui, &mut transcript_log);
+            relay_transcription(worker, &mut ui, &command_tx);
         }
 
         let mut finished = false;
@@ -222,20 +223,34 @@ fn run_session(
     if let Some(worker) = transcriber {
         worker.shutdown(TRANSCRIBE_STOP_WAIT);
     }
-    log.extend(transcript_log);
     Ok(log)
 }
 
-/// Hands what the transcription thread reported to the UI, and the final
-/// results to the log printed on exit.
-fn relay_transcription(worker: &Worker, ui: &mut Ui, log: &mut Vec<LogEntry>) {
+/// Starts transcribing `call`; the manager and the event log show it.
+fn start_transcription(
+    worker: &Worker,
+    ui: &mut Ui,
+    commands: &Sender<Command>,
+    call: Call,
+    dir: &Path,
+) {
+    ui.transcription_started(&call.stem);
+    let _ = commands.send(Command::Notify(
+        Severity::Info,
+        format!("Распознавание: {}", call.stem),
+    ));
+    worker.start(Job {
+        call,
+        dir: dir.to_owned(),
+    });
+}
+
+/// Hands what the transcription thread reported to the UI, and warnings and
+/// results to the event log (also printed on exit).
+fn relay_transcription(worker: &Worker, ui: &mut Ui, commands: &Sender<Command>) {
     while let Ok(event) = worker.events.try_recv() {
         if let Some((severity, text)) = ui.transcription_event(event) {
-            log.push(LogEntry {
-                at: Local::now(),
-                text,
-                severity,
-            });
+            let _ = commands.send(Command::Notify(severity, text));
         }
     }
 }

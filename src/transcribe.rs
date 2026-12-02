@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use serde_json::{Map, Value, json};
 use sherpa_onnx::{
     FastClusteringConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
     OfflineSpeakerSegmentationModelConfig, OfflineSpeakerSegmentationPyannoteModelConfig,
@@ -28,7 +27,9 @@ use sherpa_onnx::{
 use thiserror::Error;
 
 use crate::app::DEFAULT_MY_NAME;
-use crate::calls::{self, Call, CallsError, Participant, TRANSCRIPTIONS_DIR, TranscriptInfo};
+use crate::calls::{
+    self, Call, CallsError, Participant, TRANSCRIPT_EXT, TRANSCRIPTIONS_DIR, TranscriptInfo,
+};
 
 /// The recorder writes 16 kHz, which is also what the models expect.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -280,9 +281,20 @@ pub fn merge_lines(segments: &[Segment]) -> Vec<Segment> {
     lines
 }
 
+/// The transcript. `candidates` are the names typed for channels with
+/// several voices: who "Собеседник 1…N" may be, listed under the heading.
 #[must_use]
-pub fn render_markdown(stem: &str, segments: &[Segment], names: &[(String, String)]) -> String {
+pub fn render_markdown(
+    stem: &str,
+    segments: &[Segment],
+    names: &[(String, String)],
+    candidates: &BTreeMap<String, Vec<String>>,
+) -> String {
     let mut out = format!("# {stem}\n\n");
+    let candidates: Vec<&str> = candidates.values().flatten().map(String::as_str).collect();
+    if !candidates.is_empty() {
+        let _ = write!(out, "Собеседники: {}\n\n", candidates.join(", "));
+    }
     for line in merge_lines(segments) {
         let _ = write!(
             out,
@@ -293,51 +305,6 @@ pub fn render_markdown(stem: &str, segments: &[Segment], names: &[(String, Strin
         );
     }
     out
-}
-
-#[must_use]
-pub fn render_srt(segments: &[Segment], names: &[(String, String)]) -> String {
-    let mut blocks = Vec::new();
-    for (index, s) in segments.iter().enumerate() {
-        blocks.push(format!(
-            "{}\n{} --> {}\n{}: {}\n",
-            index + 1,
-            format_timestamp(s.start, true),
-            format_timestamp(s.end, true),
-            name_of(names, &s.speaker),
-            s.text
-        ));
-    }
-    blocks.join("\n")
-}
-
-/// The machine-readable transcript, same layout as the script's.
-#[must_use]
-pub fn render_json(
-    audio: &str,
-    model: &str,
-    segments: &[Segment],
-    names: &[(String, String)],
-    candidates: &BTreeMap<String, Vec<String>>,
-) -> String {
-    let mut object = Map::new();
-    object.insert("audio".into(), json!(audio));
-    object.insert("model".into(), json!(model));
-    let names: Map<String, Value> = names
-        .iter()
-        .map(|(id, name)| (id.clone(), json!(name)))
-        .collect();
-    object.insert("names".into(), Value::Object(names));
-    if !candidates.is_empty() {
-        object.insert("candidates".into(), json!(candidates));
-    }
-    let segments: Vec<Value> = segments
-        .iter()
-        .map(|s| json!({"start": s.start, "end": s.end, "speaker": s.speaker, "text": s.text}))
-        .collect();
-    object.insert("segments".into(), Value::Array(segments));
-    // Serializing plain strings and numbers cannot fail.
-    serde_json::to_string_pretty(&Value::Object(object)).unwrap_or_default()
 }
 
 /// Pieces of a turn that fit into one Whisper window, of equal length.
@@ -801,8 +768,8 @@ fn sample_at(sec: f32) -> usize {
     at
 }
 
-/// Writes the three transcript files, the JSON last: with it the transcript
-/// is complete. Then marks the call as recognized.
+/// Writes the Markdown transcript, then marks the call as recognized: only
+/// with the mark is the transcript complete.
 fn publish(
     call: &Call,
     dir: &Path,
@@ -812,40 +779,22 @@ fn publish(
     roster: &Roster,
 ) -> Result<(), TranscribeError> {
     let names = default_names(segments, me_name, &roster.single);
-    let audio_name = call
-        .audio
-        .iter()
-        .filter_map(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(", ");
     let out_dir = dir.join(TRANSCRIPTIONS_DIR);
     fs::create_dir_all(&out_dir).map_err(|source| TranscribeError::Write {
         path: out_dir.clone(),
         source,
     })?;
     write_atomic(
-        &calls::transcript_path(dir, &call.stem, "md"),
-        &render_markdown(&call.stem, segments, &names),
-    )?;
-    write_atomic(
-        &calls::transcript_path(dir, &call.stem, "srt"),
-        &render_srt(segments, &names),
-    )?;
-    write_atomic(
-        &calls::transcript_path(dir, &call.stem, "json"),
-        &render_json(
-            &audio_name,
-            &settings.model_name,
-            segments,
-            &names,
-            &roster.candidates,
-        ),
+        &calls::transcript_path(dir, &call.stem, TRANSCRIPT_EXT),
+        &render_markdown(&call.stem, segments, &names, &roster.candidates),
     )?;
     calls::mark_transcribed(
         &call.json,
         &TranscriptInfo {
-            file: format!("{TRANSCRIPTIONS_DIR}/{}.transcript.md", call.stem),
+            file: format!(
+                "{TRANSCRIPTIONS_DIR}/{}.transcript.{TRANSCRIPT_EXT}",
+                call.stem
+            ),
             model: settings.model_name.clone(),
             at: Local::now(),
         },
@@ -986,6 +935,11 @@ pub enum Event {
         stem: String,
         progress: Progress,
     },
+    /// Something the user should know that does not stop the job.
+    Warning {
+        stem: String,
+        text: String,
+    },
     /// The job ended; the error is text for the event log.
     Done {
         stem: String,
@@ -994,12 +948,14 @@ pub enum Event {
 }
 
 /// Runs the child for `job` and turns its output into events. The child is
-/// killed on cancel and always waited for, so none is left behind.
+/// killed on cancel and always waited for, so none is left behind. The
+/// sleep lock, if any, is held until the child is gone.
 fn run_job(
     exe: &Path,
     job: &Job,
     cancel: &AtomicBool,
     events: &Sender<Event>,
+    mut inhibitor: Option<Inhibitor>,
 ) -> Result<Finished, String> {
     let mut child = Command::new(exe)
         .arg(CHILD_FLAG)
@@ -1041,6 +997,14 @@ fn run_job(
             let _ = child.kill();
             break;
         }
+        // An inhibitor that quit (no logind, refused) is reported once.
+        if let Some(why) = inhibitor.as_mut().and_then(Inhibitor::exited) {
+            inhibitor = None;
+            let _ = events.send(Event::Warning {
+                stem: job.call.stem.clone(),
+                text: inhibit_warning(&why),
+            });
+        }
         match lines.recv_timeout(POLL) {
             Ok(line) => match ChildLine::parse(&line) {
                 Some(ChildLine::Progress(progress)) => {
@@ -1075,13 +1039,75 @@ fn run_job(
     }
 }
 
-/// Removes the half-written files of a job that did not finish.
+/// Removes the half-written transcript of a job that did not finish.
 fn remove_partial_files(dir: &Path, stem: &str) {
-    for ext in ["md", "srt", "json"] {
-        let mut part = calls::transcript_path(dir, stem, ext).into_os_string();
-        part.push(".part");
-        let _ = fs::remove_file(part);
+    let mut part = calls::transcript_path(dir, stem, TRANSCRIPT_EXT).into_os_string();
+    part.push(".part");
+    let _ = fs::remove_file(part);
+}
+
+/// Keeps the computer from sleeping while a job runs (spec 5.8): a logind
+/// sleep lock held by `systemd-inhibit` for as long as `cat` reads a pipe
+/// from this process. Should the recorder die, the pipe closes, `cat` ends
+/// and the lock goes with it: a crash cannot keep the computer awake.
+pub const INHIBIT_COMMAND: [&str; 6] = [
+    "systemd-inhibit",
+    "--what=sleep",
+    "--who=callrec",
+    "--why=Распознавание звонка",
+    "--mode=block",
+    "cat",
+];
+/// How long releasing the lock waits for the inhibitor to exit on its own.
+const INHIBIT_STOP_WAIT: Duration = Duration::from_millis(500);
+
+/// A running inhibitor process; released on drop, never left unreaped.
+#[derive(Debug)]
+struct Inhibitor {
+    child: Child,
+}
+
+impl Inhibitor {
+    fn start(command: &[String]) -> Result<Self, String> {
+        let (program, args) = command
+            .split_first()
+            .ok_or_else(|| "пустая команда".to_owned())?;
+        let child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("{program}: {e}"))?;
+        Ok(Self { child })
     }
+
+    /// `None` while the lock holds; the exit status once it is gone.
+    fn exited(&mut self) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(status.to_string()),
+            Err(e) => Some(e.to_string()),
+        }
+    }
+}
+
+impl Drop for Inhibitor {
+    fn drop(&mut self) {
+        // Closing the pipe ends `cat`, and `systemd-inhibit` with it.
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + INHIBIT_STOP_WAIT;
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The text shown when the computer may fall asleep during a job.
+fn inhibit_warning(why: &str) -> String {
+    format!("Запрет сна не работает ({why}): компьютер может уснуть во время распознавания")
 }
 
 /// The thread that runs jobs one at a time, so the UI and the recorder never wait for it.
@@ -1094,8 +1120,14 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// `exe` is this program: the jobs run as `exe --transcribe <json>`.
+    /// `exe` is this program: the jobs run as `exe --transcribe <json>`,
+    /// each under a sleep lock ([`INHIBIT_COMMAND`]).
     pub fn spawn(exe: PathBuf) -> io::Result<Self> {
+        Self::spawn_with(exe, INHIBIT_COMMAND.map(str::to_owned).to_vec())
+    }
+
+    /// Like [`Worker::spawn`], with another command holding the sleep lock.
+    pub fn spawn_with(exe: PathBuf, inhibit: Vec<String>) -> io::Result<Self> {
         let (jobs, job_rx) = crossbeam_channel::unbounded::<Job>();
         let (event_tx, events) = crossbeam_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1105,7 +1137,17 @@ impl Worker {
             .spawn(move || {
                 for job in job_rx {
                     flag.store(false, Ordering::Relaxed);
-                    let result = run_job(&exe, &job, &flag, &event_tx);
+                    let inhibitor = match Inhibitor::start(&inhibit) {
+                        Ok(inhibitor) => Some(inhibitor),
+                        Err(e) => {
+                            let _ = event_tx.send(Event::Warning {
+                                stem: job.call.stem.clone(),
+                                text: inhibit_warning(&e),
+                            });
+                            None
+                        }
+                    };
+                    let result = run_job(&exe, &job, &flag, &event_tx, inhibitor);
                     if result.is_err() {
                         remove_partial_files(&job.dir, &job.call.stem);
                     }
@@ -1293,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_srt_and_json() {
+    fn markdown() {
         let segments = [
             seg(0.0, 1.5, "me", "привет"),
             seg(2.0, 3.25, "them", "здравствуй"),
@@ -1303,29 +1345,29 @@ mod tests {
             ("them".to_owned(), "Алексей Ф.".to_owned()),
         ];
 
-        let md = render_markdown("звонок", &segments, &names);
-        let srt = render_srt(&segments, &names);
-        let json: Value = serde_json::from_str(&render_json(
-            "звонок.flac",
-            "large-v3",
-            &segments,
-            &names,
-            &BTreeMap::from([("them".to_owned(), vec!["Алексей Ф.".to_owned()])]),
-        ))
-        .unwrap();
+        let md = render_markdown("звонок", &segments, &names, &BTreeMap::new());
 
         assert_eq!(
             md,
             "# звонок\n\n**[00:00:00] Александр М.:** привет\n\n**[00:00:02] Алексей Ф.:** здравствуй\n\n"
         );
+    }
+
+    #[test]
+    fn markdown_lists_who_the_numbered_speakers_may_be() {
+        let segments = [seg(0.0, 1.0, "them#1", "да")];
+        let names = [("them#1".to_owned(), "Собеседник 1".to_owned())];
+        let candidates = BTreeMap::from([(
+            "them".to_owned(),
+            vec!["Алексей Ф.".to_owned(), "Дмитрий К.".to_owned()],
+        )]);
+
+        let md = render_markdown("звонок", &segments, &names, &candidates);
+
         assert_eq!(
-            srt,
-            "1\n00:00:00,000 --> 00:00:01,500\nАлександр М.: привет\n\n2\n00:00:02,000 --> 00:00:03,250\nАлексей Ф.: здравствуй\n"
+            md,
+            "# звонок\n\nСобеседники: Алексей Ф., Дмитрий К.\n\n**[00:00:00] Собеседник 1:** да\n\n"
         );
-        assert_eq!(json["names"]["them"], "Алексей Ф.");
-        assert_eq!(json["candidates"]["them"][0], "Алексей Ф.");
-        assert_eq!(json["segments"][1]["text"], "здравствуй");
-        assert_eq!(json["model"], "large-v3");
     }
 
     #[test]
@@ -1411,12 +1453,75 @@ mod tests {
         }
     }
 
+    /// A worker whose sleep lock is a plain `cat`: no real lock in tests.
+    fn worker(exe: PathBuf) -> Worker {
+        Worker::spawn_with(exe, vec!["cat".into()]).unwrap()
+    }
+
     fn wait_done(worker: &Worker) -> Result<Finished, String> {
+        wait_done_noting(worker, &mut Vec::new())
+    }
+
+    /// Waits for the end of the job, collecting the warnings on the way.
+    fn wait_done_noting(worker: &Worker, warnings: &mut Vec<String>) -> Result<Finished, String> {
         loop {
             match worker.events.recv_timeout(Duration::from_secs(20)).unwrap() {
                 Event::Done { result, .. } => return result,
+                Event::Warning { text, .. } => warnings.push(text),
                 Event::Progress { .. } => {}
             }
+        }
+    }
+
+    fn alive(pid: &str) -> bool {
+        Path::new("/proc").join(pid.trim()).exists()
+    }
+
+    #[test]
+    fn the_sleep_lock_is_held_while_the_job_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_pid = dir.path().join("lock.pid");
+        let exe = fake_child(dir.path(), "printf 'progress\\t\\tstart\\n'; exec sleep 30");
+        let worker = Worker::spawn_with(
+            exe,
+            vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo $$ > {}; exec cat", lock_pid.display()),
+            ],
+        )
+        .unwrap();
+        worker.start(job(dir.path()));
+        worker.events.recv_timeout(Duration::from_secs(20)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock_pid.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let pid = fs::read_to_string(&lock_pid).unwrap();
+        assert!(alive(&pid));
+
+        worker.cancel();
+
+        assert_eq!(wait_done(&worker), Err("отменено".into()));
+        assert!(!alive(&pid));
+    }
+
+    #[test]
+    fn a_failed_sleep_lock_is_a_warning_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_child(dir.path(), "sleep 0.5; printf 'done\\t1\\t0\\tm\\n'");
+        for command in [
+            vec!["false".to_owned()],
+            vec!["/nonexistent/inhibit".to_owned()],
+        ] {
+            let worker = Worker::spawn_with(exe.clone(), command).unwrap();
+            let mut warnings = Vec::new();
+
+            worker.start(job(dir.path()));
+
+            assert!(wait_done_noting(&worker, &mut warnings).is_ok());
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("Запрет сна"), "{warnings:?}");
         }
     }
 
@@ -1427,7 +1532,7 @@ mod tests {
             dir.path(),
             "printf 'progress\\t0.5\\tполовина\\n[noise]\\ndone\\t3\\t0\\tm\\n'",
         );
-        let worker = Worker::spawn(exe).unwrap();
+        let worker = worker(exe);
 
         worker.start(job(dir.path()));
 
@@ -1456,7 +1561,7 @@ mod tests {
     fn a_crashed_child_is_an_error_with_its_last_words() {
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_child(dir.path(), "echo 'segmentation fault' >&2; exit 139");
-        let worker = Worker::spawn(exe).unwrap();
+        let worker = worker(exe);
 
         worker.start(job(dir.path()));
 
@@ -1475,7 +1580,7 @@ mod tests {
             .join("c.transcript.md.part");
         fs::write(&part, "half").unwrap();
         let exe = fake_child(dir.path(), "printf 'failed\\tнет модели\\n'; exit 1");
-        let worker = Worker::spawn(exe).unwrap();
+        let worker = worker(exe);
 
         worker.start(job(dir.path()));
 
@@ -1495,7 +1600,7 @@ mod tests {
                 pid_file.display()
             ),
         );
-        let worker = Worker::spawn(exe).unwrap();
+        let worker = worker(exe);
         worker.start(job(dir.path()));
         worker.events.recv_timeout(Duration::from_secs(20)).unwrap();
         let started = Instant::now();

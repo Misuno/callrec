@@ -59,6 +59,8 @@ pub enum Command {
     SetMyName(String),
     /// The speakers were edited: names separated by commas (spec 5.7).
     SetSpeakers(String),
+    /// A message from outside the recorder (transcription) for the event log.
+    Notify(Severity, String),
 }
 
 /// Why the app exits; shown in the event log.
@@ -470,6 +472,7 @@ impl<S: Storage> App<S> {
             Command::SetTitle(title) => self.title = title,
             Command::SetMyName(name) => self.my_name = name,
             Command::SetSpeakers(names) => self.speakers = names,
+            Command::Notify(severity, text) => self.log(now, severity, text),
         }
     }
 
@@ -788,7 +791,8 @@ pub fn allows(state: State, command: &Command) -> bool {
         Command::Quit(_)
         | Command::SetTitle(_)
         | Command::SetMyName(_)
-        | Command::SetSpeakers(_) => true,
+        | Command::SetSpeakers(_)
+        | Command::Notify(..) => true,
     }
 }
 
